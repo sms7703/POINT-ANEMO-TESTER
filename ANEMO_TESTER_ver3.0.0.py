@@ -19,13 +19,17 @@ import urllib.request
 # ---------------------------
 # 앱 버전 / 깃허브 설정
 # ---------------------------
-__VERSION__ = "3.0.0"                 # 현재 앱 버전
+__VERSION__ = "3.0.0"                 # 현재 앱 버전 (원하는 버전으로 수정)
 GITHUB_OWNER = "sms7703"              # 깃허브 아이디
-GITHUB_REPO  = "POINT-ANEMO-TESTER"          # 리포 이름
+GITHUB_REPO  = "POINT-ANEMO-TESTER"   # 리포 이름
 ASSET_NAME_PREFIX = "ANEMO_TESTER_ver"  # 릴리스 자산 파일 접두사(한글 OK)
 
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 USER_AGENT = "AnemoTester-Updater"
+
+# ---------------------------
+# 자동 업데이트 관련 함수들
+# ---------------------------
 
 def _parse_version(v: str):
     v = v.strip().lstrip('vV')
@@ -42,17 +46,20 @@ def _gh_get_latest_release():
     req = urllib.request.Request(GITHUB_LATEST_API, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=10) as r:
         data = json.loads(r.read().decode("utf-8"))
+
     tag = data.get("tag_name") or ""
     assets = data.get("assets", [])
+
     exe_asset = None
     sha_asset = None
     for a in assets:
-        name = a.get("name","")
-        # 접두사 + .exe 자산 찾기(한글/공백 지원)
+        name = a.get("name", "")
+        # 접두사 + .exe 자산 찾기(한글/공백 OK)
         if name.lower().endswith(".exe") and name.startswith(ASSET_NAME_PREFIX):
             exe_asset = a
         elif name.lower().endswith(".sha256"):
             sha_asset = a
+
     return tag, exe_asset, sha_asset
 
 def _download(url: str, outpath: str):
@@ -77,93 +84,86 @@ def _read_sha256_from_text(path: str) -> str:
         pass
     return ""
 
-# --- PowerShell 기반 교체 스크립트(유니코드/공백 경로 안전) ---
-def _write_replace_and_restart_ps1(current_exe: str, new_exe: str):
-    ps = f"""
-$ErrorActionPreference = "Stop"
-Start-Sleep -Milliseconds 800
-
-# 현재 실행 파일이 잠금 해제될 때까지 삭제 재시도
-$tries = 0
-while (Test-Path "{current_exe}") {{
-    try {{
-        Remove-Item -LiteralPath "{current_exe}" -Force
-        break
-    }} catch {{
-        $tries += 1
-        if ($tries -gt 50) {{ break }}
-        Start-Sleep -Milliseconds 200
-    }}
-}}
-
-if (Test-Path "{current_exe}") {{
-    try {{ Remove-Item -LiteralPath "{current_exe}" -Force }} catch {{}}
-}}
-
-Move-Item -LiteralPath "{new_exe}" -Destination "{current_exe}" -Force
-Start-Process -FilePath "{current_exe}"
-
-$me = $MyInvocation.MyCommand.Path
-Start-Sleep -Milliseconds 500
-Remove-Item -LiteralPath $me -Force
-"""
-    fd, ps1_path = tempfile.mkstemp(prefix="anemo_update_", suffix=".ps1")
-    os.close(fd)
-    with open(ps1_path, "w", encoding="utf-8") as f:
-        f.write(ps)
-    return ps1_path
-
-def _run_replacer_and_exit(current_exe: str, new_exe: str, parent_window=None):
-    ps1 = _write_replace_and_restart_ps1(current_exe, new_exe)
-    sp.Popen(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1],
-        creationflags=0x00000008,  # DETACHED_PROCESS
-        close_fds=True
-    )
-    if parent_window is not None:
-        try:
-            parent_window.after(100, parent_window.destroy)
-        except:
-            os._exit(0)
-    else:
-        os._exit(0)
 
 def check_and_maybe_update(parent_window=None):
+    """
+    1) GitHub /releases/latest 에서 최신 버전 확인후 다운가능
+    2) 새 exe를 Temp에 다운로드
+    3) 현재 실행 파일이 있는 폴더(install_dir)에 복사
+    4) 그 복사된 exe를 실행하고 현재 프로그램 종료
+    """
+    # 현재 실행 파일 경로 (PyInstaller EXE 또는 .py)
     if getattr(sys, 'frozen', False):
-        current_exe = sys.executable
+        current_exe = os.path.abspath(sys.executable)
     else:
         current_exe = os.path.abspath(sys.argv[0])
 
+    install_dir = os.path.dirname(current_exe)  # ★ 설치 기준 폴더
+
     try:
         tag, exe_asset, sha_asset = _gh_get_latest_release()
-    except Exception:
+    except Exception as e:
+        print("업데이트 체크 실패:", e)
         return
 
     if not tag or not exe_asset:
         return
 
-    remote_ver = tag
+    remote_ver = tag  # 예: "v3.0.1"
     if not _is_newer(remote_ver, __VERSION__):
         return
 
-    if not messagebox.askyesno("업데이트 확인", f"새 버전 {remote_ver}이(가) 있습니다.\n지금 업데이트할까요?"):
+    if not messagebox.askyesno(
+        "업데이트 확인",
+        f"새 버전 {remote_ver}이(가) 있습니다.\n"
+        f"현재 폴더에 새 실행 파일을 설치할까요?\n\n"
+        f"폴더: {install_dir}"
+    ):
         return
 
+    # 1) Temp 폴더에 다운로드
     tmp_dir = tempfile.mkdtemp(prefix="anemo_dl_")
-    new_exe_path = os.path.join(tmp_dir, exe_asset["name"])
-    try:
-        _download(exe_asset["browser_download_url"], new_exe_path)
+    tmp_exe_path = os.path.join(tmp_dir, exe_asset["name"])
 
+    try:
+        _download(exe_asset["browser_download_url"], tmp_exe_path)
+
+        # 2) sha256 검증(있으면)
         if sha_asset:
             sha_path = os.path.join(tmp_dir, sha_asset["name"])
             _download(sha_asset["browser_download_url"], sha_path)
             want = _read_sha256_from_text(sha_path).lower()
-            got  = _sha256_file(new_exe_path).lower()
+            got  = _sha256_file(tmp_exe_path).lower()
             if want and want != got:
                 messagebox.showerror("업데이트 실패", "무결성 검증 실패(sha256 불일치)")
                 return
 
-        _run_replacer_and_exit(current_exe, new_exe_path, parent_window)
+        # 3) 설치 폴더에 복사 (같은 이름으로)
+        final_exe_path = os.path.join(install_dir, exe_asset["name"])
+        shutil.copy2(tmp_exe_path, final_exe_path)
+
+        # 4) 안내 후 새 exe 실행
+        messagebox.showinfo(
+            "업데이트 완료",
+            f"새 버전이 설치되었습니다.\n\n"
+            f"파일: {final_exe_path}\n"
+            f"프로그램이 새 버전으로 다시 시작됩니다."
+        )
+
+        try:
+            sp.Popen([final_exe_path], cwd=install_dir, close_fds=True)
+        except Exception as e:
+            messagebox.showerror("업데이트 실패", f"새 버전 실행 오류: {e}")
+            return
+
+        # 5) 현재 프로그램 종료
+        if parent_window is not None:
+            try:
+                parent_window.after(100, parent_window.destroy)
+            except:
+                os._exit(0)
+        else:
+            os._exit(0)
 
     except Exception as e:
         messagebox.showerror("업데이트 실패", f"{e}")
@@ -543,9 +543,9 @@ class AnemometerTesterApp:
         self.patch_note_text = (
             "=== 패치노트 ===\n"
             f"최종버전:{__VERSION__}\n\n"
-            "1) GitHub 릴리스 기반 자동 업데이트(PowerShell 교체) 내장\n"
-            "2) 사용법(F1) 간단 정리, 버튼 상단 배치\n"
-            "3) 703 스케일 32767/360 유지, 파서 안정화\n"
+            "1) GitHub 릴리스 기반 자동 업데이트 내장\n"
+            "2) 703 스케일 32767/360 유지"
+            "\n 스케일오차 ±2\n"
         )
 
         # 사용법(간단 버전)
@@ -573,6 +573,8 @@ class AnemometerTesterApp:
 
         # 실행 후 자동 업데이트 확인
         self.master.after(1500, lambda: check_and_maybe_update(self.master))
+
+    # ----- 여기부터 기존 GUI / 유틸 함수들 -----
 
     def check_my_ip(self):
         try:
@@ -941,9 +943,14 @@ class AnemometerTesterApp:
         self.rx_display_var.set("수신 데이터: 연결 종료")
 
     def on_closing(self):
-        self.disconnect()
-        self.master.destroy()
+        try:
+            self.disconnect()
+        finally:
+            self.master.destroy()
 
+# ---------------------------
+# 메인 진입점
+# ---------------------------
 if __name__ == "__main__":
     root = tk.Tk()
     app = AnemometerTesterApp(root)
